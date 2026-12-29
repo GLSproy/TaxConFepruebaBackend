@@ -1,5 +1,6 @@
 from datetime import date
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,9 @@ from pydantic import BaseModel, Field
 from ai_model_core.config import GenerationRequest, GenerationResult, QuantizationConfig
 from backend.core.config import get_settings
 from backend.db.supabase_client import SupabaseRestClient
+from backend.services.citation_validator import validar_respuesta
 from backend.services.embedding_service import format_pgvector_literal, get_shared_embedder
+from backend.services.normalizer import Normalizacion, normalizar_consulta, sinonimos_enlace
 from backend.services.reranker_service import get_shared_reranker
 from data_pipeline.schemas import NormativeChunk, NormativeConflict, SourceHierarchyLevel
 from data_pipeline.scrapers.live_search import search_official_portals_live
@@ -31,6 +34,12 @@ INTERNAL_MODEL_TOP_K = 6
 MAX_CHARS_PER_CHUNK = 1350
 MAX_NEW_TOKENS_CHAT = 380
 MAX_CACHE_ENTRIES = 128
+ABSTENTION_ANSWER = (
+    "Insuficiencia de evidencia normativa: los extractos oficiales disponibles en el contexto "
+    "no responden directamente esta consulta. Para evitar imprecisiones, carga la norma específica "
+    "o consulta el portal oficial correspondiente."
+)
+LOGGER = logging.getLogger(__name__)
 
 
 class ConsultationRequest(BaseModel):
@@ -200,7 +209,7 @@ def _extract_date_from_question(question: str) -> Optional[date]:
 
 def _try_direct_portal_link_answer(question: str) -> Optional[tuple[str, NormativeChunk]]:
     norm = _normalize_text(question)
-    is_link_intent = any(k in norm for k in ("link", "enlace", "url", "pagina", "portal", "web"))
+    is_link_intent = any(k in norm for k in (*sinonimos_enlace(), "portal"))
     if not is_link_intent or len(norm) > 110:
         return None
     if any(k in norm for k in ("igv", "renta", "621", "617", "percepcion", "retencion", "detraccion", "prorrata", "cambio", "cronograma")):
@@ -346,7 +355,33 @@ def _try_live_fx_answer(question: str) -> Optional[tuple[str, NormativeChunk]]:
     return None
 
 
+def _confirmation_answer(normalizacion: Normalizacion) -> str:
+    if normalizacion.sugerencia:
+        return (
+            "Insuficiencia de evidencia normativa: "
+            f"¿Quisiste decir «{normalizacion.sugerencia}»? Confirma la corrección "
+            "para consultar; no se aplicó automáticamente."
+        )
+    palabras = ", ".join(normalizacion.no_reconocidas) or normalizacion.original
+    return (
+        "Insuficiencia de evidencia normativa: "
+        f"no se entendió «{palabras}». Reformula la consulta con otras palabras; "
+        "no se inventó ninguna equivalencia."
+    )
+
+
+CITATION_MARKER_RE = re.compile(
+    r"[ \t]*\[(?:Fuente\s*\d+|F\d+|FV\s*\d+|(?:CHUNK|DOC|REF):[^\]]*)\][ \t]*",
+    re.I,
+)
+
+
 def _clean_model_answer(text: str) -> str:
+    """Limpia formato del modelo sin quitar marcadores de cita.
+
+    Los marcadores se conservan para que ``validar_respuesta`` los verifique
+    antes de retirarlos del texto visible en el panel de respuesta.
+    """
     cleaned = text.strip()
     cleaned = re.sub(r"(?im)^\s*base legal citada\s*:.*$", "", cleaned)
     cleaned = re.sub(r"(?im)^\s*fuente\s*:.*$", "", cleaned)
@@ -356,11 +391,24 @@ def _clean_model_answer(text: str) -> str:
     cleaned = re.sub(r"(?im)^\s*criterio oficial\s*:\s*", "", cleaned)
     cleaned = UUID_PATTERN.sub("", cleaned)
     cleaned = SHORT_UUID_PATTERN.sub("", cleaned)
-    cleaned = re.sub(r"\s*\[(?:Fuente\s*\d+|F\d+|FV\s*\d+)\]\s*$", "", cleaned, flags=re.I)
     cleaned = re.sub(r"^\[\d+\]\s*N\d+\s*\|\s*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\(\s*\)", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+
+def _strip_citation_markers(text: str) -> str:
+    """Retira marcadores de cita del texto visible ya validado."""
+    cleaned = CITATION_MARKER_RE.sub(" ", text)
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _is_citable_chunk(chunk: NormativeChunk) -> bool:
+    return bool(chunk.is_citable) and int(chunk.hierarchy_level) <= 4
 
 
 def _normalize_text(text: str) -> str:
@@ -486,6 +534,7 @@ class RagConsultationService:
                     "select": "id,document_id,chunk_index,article_ref,content,hierarchy_level,is_citable,effective_from,effective_to",
                     "document_id": f"in.({in_list})",
                     "is_citable": "eq.true",
+                    "hierarchy_level": "lte.4",
                     "limit": "40",
                 },
             )
@@ -495,6 +544,8 @@ class RagConsultationService:
         scored: list[tuple[float, NormativeChunk]] = []
         for row in rows:
             chunk = self._build_chunk(row, docs_by_id)
+            if not _is_citable_chunk(chunk):
+                continue
             norm_body = _normalize_text(chunk.content)
             hits = len(query_terms & _tokenize_terms(norm_body))
             month_bonus = 2.0 if any(m in norm_body for m in ("noviembre", "nov-2026", "diciembre", "dic")) and (
@@ -528,6 +579,8 @@ class RagConsultationService:
             scored_semantic: list[tuple[float, NormativeChunk]] = []
             for row in semantic_rows:
                 chunk = self._build_chunk(row, docs_by_id)
+                if not _is_citable_chunk(chunk):
+                    continue
                 sim = float(row.get("similarity") or 0.0)
                 doc = docs_by_id.get(chunk.document_id, {})
                 combined = f"{doc.get('norm_number', '')} {doc.get('title', '')} {chunk.article_ref or ''} {chunk.content}"
@@ -559,6 +612,9 @@ class RagConsultationService:
                         required_terms=required_concepts or query_terms,
                         max_results=MAX_TOP_K,
                     )
+                    live_first = [
+                        chunk for chunk in live_first if _is_citable_chunk(chunk)
+                    ]
                     if live_first:
                         return live_first[:bounded_k]
                 candidates = [chunk for _, chunk in scored_semantic[:25]]
@@ -606,6 +662,8 @@ class RagConsultationService:
                 hierarchy_bonus = (5 - hierarchy) * 0.12
                 lex_score = float(overlap) + (header_hits * 0.75) + (coverage * 2.0) + hierarchy_bonus
                 chunk = self._build_chunk(row, docs_by_id)
+                if not _is_citable_chunk(chunk):
+                    continue
                 lexical_scored.append((lex_score, overlap, chunk))
 
         if lexical_scored:
@@ -618,6 +676,9 @@ class RagConsultationService:
                 required_terms=required_concepts or query_terms,
                 max_results=bounded_k,
             )
+            live_chunks = [
+                chunk for chunk in live_chunks if _is_citable_chunk(chunk)
+            ]
             if live_chunks:
                 return live_chunks[:bounded_k]
         return []
@@ -626,7 +687,26 @@ class RagConsultationService:
         consultation_id = str(uuid.uuid4())
         settings = get_settings()
 
-        direct_portal = _try_direct_portal_link_answer(request.question)
+        normalizacion = normalizar_consulta(request.question)
+        if normalizacion.requiere_confirmacion:
+            answer_text = _confirmation_answer(normalizacion)
+            saved_id = self._save_pending_curation(
+                consultation_id=consultation_id,
+                question=request.question,
+                chunk_ids=[],
+                model_response=answer_text,
+            )
+            return ConsultationResponse(
+                consultation_id=saved_id,
+                answer=answer_text,
+                adapter_version=settings.active_adapter_version,
+                retrieved_chunks=[],
+                conflicts=[],
+                insufficient_evidence=True,
+            )
+
+        question = normalizacion.texto
+        direct_portal = _try_direct_portal_link_answer(question)
         if direct_portal is not None:
             direct_answer, direct_chunk = direct_portal
             saved_id = self._save_pending_curation(
@@ -644,7 +724,7 @@ class RagConsultationService:
                 insufficient_evidence=False,
             )
 
-        live_fx = _try_live_fx_answer(request.question)
+        live_fx = _try_live_fx_answer(question)
         if live_fx is not None:
             fx_answer, fx_chunk = live_fx
             saved_id = self._save_pending_curation(
@@ -662,7 +742,13 @@ class RagConsultationService:
                 insufficient_evidence=False,
             )
 
-        retrieved = self._retrieve_ranked_chunks(request.question, INTERNAL_MODEL_TOP_K)
+        # El mismo conjunto de fuentes citables se usa como contexto, para validar
+        # citas y para el panel de respaldo (máximo MAX_TOP_K extractos).
+        retrieved = [
+            chunk
+            for chunk in self._retrieve_ranked_chunks(question, INTERNAL_MODEL_TOP_K)
+            if _is_citable_chunk(chunk)
+        ][:MAX_TOP_K]
 
         if not retrieved:
             answer_text = (
@@ -695,7 +781,7 @@ class RagConsultationService:
         ]
 
         chunk_ids = [chunk.chunk_id for chunk in retrieved if chunk.chunk_id]
-        cache_key = _build_cache_key(request.question, chunk_ids, settings.active_adapter_version)
+        cache_key = _build_cache_key(question, chunk_ids, settings.active_adapter_version)
         cached = _RESPONSE_CACHE.get(cache_key)
 
         if cached is not None:
@@ -704,7 +790,7 @@ class RagConsultationService:
             generator = self._get_generator()
             gen_result = generator.generate(
                 GenerationRequest(
-                    prompt=request.question,
+                    prompt=question,
                     context_chunks=context_strings,
                     max_new_tokens=MAX_NEW_TOKENS_CHAT,
                     temperature=0.1,
@@ -714,7 +800,7 @@ class RagConsultationService:
                 _RESPONSE_CACHE.clear()
             _RESPONSE_CACHE[cache_key] = gen_result
 
-        cleaned_answer = _clean_model_answer(gen_result.text) or gen_result.text
+        cleaned_answer = _clean_model_answer(gen_result.text)
         norm_ans = _normalize_text(cleaned_answer)
         is_insufficient = gen_result.insufficient_evidence or any(
             phrase in norm_ans
@@ -733,13 +819,16 @@ class RagConsultationService:
         )
 
         if is_insufficient and os.getenv("ENABLE_LIVE_WEB_FALLBACK", "true").strip().lower() in ("1", "true", "yes", "on"):
-            required_concepts = _extract_required_concepts(request.question)
-            query_terms = _tokenize_terms(request.question)
+            required_concepts = _extract_required_concepts(question)
+            query_terms = _tokenize_terms(question)
             live_chunks = search_official_portals_live(
-                question=request.question,
+                question=question,
                 required_terms=required_concepts or query_terms,
                 max_results=MAX_TOP_K,
             )
+            live_chunks = [
+                chunk for chunk in live_chunks if _is_citable_chunk(chunk)
+            ][:MAX_TOP_K]
             if live_chunks:
                 live_context = [
                     (
@@ -753,13 +842,13 @@ class RagConsultationService:
                 generator = self._get_generator()
                 live_gen = generator.generate(
                     GenerationRequest(
-                        prompt=request.question,
+                        prompt=question,
                         context_chunks=live_context,
                         max_new_tokens=MAX_NEW_TOKENS_CHAT,
                         temperature=0.1,
                     )
                 )
-                live_cleaned = _clean_model_answer(live_gen.text) or live_gen.text
+                live_cleaned = _clean_model_answer(live_gen.text)
                 live_insuf = live_gen.insufficient_evidence or (
                     "insuficiencia de evidencia normativa" in _normalize_text(live_cleaned)
                 )
@@ -769,6 +858,31 @@ class RagConsultationService:
                     chunk_ids = [chunk.chunk_id for chunk in retrieved if chunk.chunk_id]
                     is_insufficient = False
                     gen_result = live_gen
+
+        conflicts: list[NormativeConflict] = []
+        validation_errors = validar_respuesta(
+            answer=cleaned_answer,
+            retrieved_chunks=retrieved,
+            cited_chunk_ids=gen_result.cited_chunk_ids,
+            has_conflict=gen_result.has_conflict,
+            conflicts=conflicts,
+            insufficient_evidence=is_insufficient,
+        )
+        if validation_errors:
+            LOGGER.warning(
+                "Validación de citas fallida en consulta %s: %s",
+                consultation_id,
+                "; ".join(validation_errors),
+            )
+            cleaned_answer = ABSTENTION_ANSWER
+            is_insufficient = True
+        else:
+            # Las citas ya fueron validadas; el contrato del frontend las muestra
+            # en el panel de respaldo, no como ruido dentro del texto.
+            cleaned_answer = _strip_citation_markers(cleaned_answer)
+            if not any(caracter.isalnum() for caracter in cleaned_answer):
+                cleaned_answer = ABSTENTION_ANSWER
+                is_insufficient = True
 
         saved_id = self._save_pending_curation(
             consultation_id=consultation_id,
@@ -781,8 +895,8 @@ class RagConsultationService:
             consultation_id=saved_id,
             answer=cleaned_answer,
             adapter_version=gen_result.adapter_version,
-            retrieved_chunks=retrieved[:MAX_TOP_K],
-            conflicts=[],
+            retrieved_chunks=retrieved,
+            conflicts=conflicts,
             insufficient_evidence=is_insufficient,
         )
 

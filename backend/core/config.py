@@ -1,5 +1,11 @@
 from functools import lru_cache
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Raíz del paquete `backend` (./backend en local, /root/backend en Modal).
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
 class Settings(BaseSettings):
@@ -27,6 +33,12 @@ class Settings(BaseSettings):
     quantization_bits: int = 4
     max_vram_gb: int = 6
     data_datasets_dir: str = "./data/datasets"
+    normalizacion_umbral_similitud: float = 0.85
+    normalizacion_yaml_path: Path = BACKEND_ROOT / "data" / "normalizacion.yaml"
+
+    @property
+    def backend_root(self) -> Path:
+        return BACKEND_ROOT
 
 
 @lru_cache

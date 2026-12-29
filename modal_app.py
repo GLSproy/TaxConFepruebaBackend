@@ -42,6 +42,7 @@ cpu_image = (
         "uvicorn[standard]>=0.32.0",
         "pydantic>=2.10.0",
         "pydantic-settings>=2.7.0",
+        "pyyaml>=6.0.2",
         "python-multipart>=0.0.19",
         "pyjwt>=2.10.0",
         "passlib[bcrypt]>=1.7.4",
@@ -83,6 +84,7 @@ gpu_image = (
         "tokenizers>=0.21.0",
         "pydantic>=2.10.0",
         "pydantic-settings>=2.7.0",
+        "pyyaml>=6.0.2",
         "httpx>=0.28.0",
     )
     .env(
