@@ -218,6 +218,35 @@ def test_contexto_y_fuentes_devueltas_se_limitan_a_dos_y_coinciden(monkeypatch) 
     assert response.answer == "La tasa del IGV es 18% según el Art. 18 de la Ley del IGV."
 
 
+def test_recorta_a_dos_los_chunks_devueltos_por_el_fake(monkeypatch) -> None:
+    monkeypatch.setattr(rag_module, "_RESPONSE_CACHE", {})
+    monkeypatch.setenv("ENABLE_LIVE_WEB_FALLBACK", "false")
+    chunks = [
+        _chunk(chunk_id="CH-1", document_id="DOC-1", article_ref="Art. 18"),
+        _chunk(chunk_id="CH-2", document_id="DOC-2", article_ref="Art. 19"),
+        _chunk(chunk_id="CH-3", document_id="DOC-3", article_ref="Art. 20"),
+    ]
+    client = _FakeSupabase()
+    generator = _FakeGenerator(
+        GenerationResult(
+            text="La tasa del IGV es 18% según el Art. 18 [Fuente 1].",
+            cited_chunk_ids=["CH-1"],
+            has_conflict=False,
+            insufficient_evidence=False,
+            adapter_version="v0.1",
+        )
+    )
+    service = RagConsultationService(supabase_client=client, generator=generator)
+    monkeypatch.setattr(
+        service, "_retrieve_ranked_chunks", lambda question, top_k: chunks
+    )
+
+    response = service.answer_question(ConsultationRequest(question="dame la lwy del igv"))
+
+    assert len(response.retrieved_chunks) == 2
+    assert [chunk.chunk_id for chunk in response.retrieved_chunks] == ["CH-1", "CH-2"]
+
+
 def test_cita_a_fuente_fuera_del_contexto_devuelto_abstiene(monkeypatch) -> None:
     monkeypatch.setattr(rag_module, "_RESPONSE_CACHE", {})
     monkeypatch.setenv("ENABLE_LIVE_WEB_FALLBACK", "false")

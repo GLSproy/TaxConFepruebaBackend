@@ -744,11 +744,9 @@ class RagConsultationService:
 
         # El mismo conjunto de fuentes citables se usa como contexto, para validar
         # citas y para el panel de respaldo (máximo MAX_TOP_K extractos).
-        retrieved = [
-            chunk
-            for chunk in self._retrieve_ranked_chunks(question, INTERNAL_MODEL_TOP_K)
-            if _is_citable_chunk(chunk)
-        ][:MAX_TOP_K]
+        retrieved = self._retrieve_ranked_chunks(question, INTERNAL_MODEL_TOP_K)
+        retrieved = [chunk for chunk in retrieved if _is_citable_chunk(chunk)]
+        retrieved = retrieved[:MAX_TOP_K]
 
         if not retrieved:
             answer_text = (
